@@ -1,0 +1,713 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Just Go Up (JS)</title>
+    <style>
+        html, body { margin:0; padding:0; background:#121218; color:#e6e6f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+        canvas { display:block; margin:0 auto; background:#121218; image-rendering: crisp-edges; image-rendering: pixelated; }
+        .wrap { display:flex; justify-content:center; align-items:center; padding:10px 0; }
+    </style>
+</head>
+<body>
+<div class="wrap"><canvas id="game" width="480" height="720"></canvas></div>
+
+<script>
+    (() => {
+        // ---------------- Config ----------------
+        const WIDTH = 480, HEIGHT = 720;
+        const FPS = 60;
+
+        const COLS = 7;
+        const VISIBLE_ROWS = 14;
+        const CELL_W = Math.floor(WIDTH / COLS);
+        const CELL_H = Math.floor(HEIGHT / VISIBLE_ROWS);
+
+        // Camera behavior
+        const BOTTOM_ANCHOR_ROW = 2;
+        const TOP_MAX_SCREEN_ROW = VISIBLE_ROWS - 3;
+
+        // Gameplay tuning
+        const ROCK_SPAWN_EVERY_FRAMES = 42;
+        const ROCK_SPEED_MIN = 0.12, ROCK_SPEED_MAX = 0.28; // rows per frame
+        const HOLDS_PER_ROW_RANGE = [2,5];
+        const HELMET_CHANCE_PER_ROW = 0.18;
+        const GRAPPLE_CHANCE_PER_ROW = 0.12;
+        const INVINCIBLE_FRAMES = 35;
+
+        // Colors
+        const BG = "#121218";
+        const GRID = "rgb(40,40,50)";
+        const HOLD_COL = "rgb(200,220,255)";
+        const PLAYER_COL = "rgb(255,230,90)";
+        const ROCK_COL = "rgb(200,70,60)";
+        const TEXT = "rgb(230,230,240)";
+        const WARN = "rgb(255,130,120)";
+        const HUD_BG = "rgb(25,25,32)";
+        const HUD_HEIGHT = 48; // solid bar so text never overlaps busy background
+
+        // Assets
+        const ASSETS_DIR = "assets";
+        const BG_IMAGE_PATH = `${ASSETS_DIR}/background.png`;
+        const CLIMBER_IMAGE_PATH = `${ASSETS_DIR}/climber.png`;
+        const ROCK_IMAGE_PATH = `${ASSETS_DIR}/rock.png`;
+        const HELMET_IMAGE_PATH = `${ASSETS_DIR}/helmet.png`;
+        const CAM_IMAGE_PATH = `${ASSETS_DIR}/cam.png`;
+        const HOLD_IMAGE_PATHS = [
+            "assets/holds/hold1.png",
+            "assets/holds/hold2.png",
+            "assets/holds/hold3.png",
+            "assets/holds/hold4.png"
+        ];
+
+        // Intro text
+        const INTRO_LINES = [
+            "Just Go Up",
+            "",
+            "Rules:",
+            "",
+            "You can only move up, left, right",
+            "or diagonally up-left or up-right if there is a hold.",
+            "Pick up helmets and gear as you go.",
+            "Helmets protect you from rocks.",
+            "Gear lets you skip two rows (Space).",
+            "",
+            "Press any key to SEND IT!"
+        ];
+
+        // Canvas setup (HiDPI aware)
+        const canvas = document.getElementById("game");
+        const ctx = canvas.getContext("2d");
+        const dpr = Math.max(1, Math.floor(window.devicePixelRatio || 1));
+        function setupHiDPI() {
+            canvas.style.width = WIDTH + "px";
+            canvas.style.height = HEIGHT + "px";
+            canvas.width = WIDTH * dpr;
+            canvas.height = HEIGHT * dpr;
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        setupHiDPI();
+
+        // ---------------- Utilities ----------------
+        const rndInt = (a,b) => (a + Math.floor(Math.random() * (b - a + 1)));
+        const rndChoice = arr => arr[Math.floor(Math.random() * arr.length)];
+        const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+        // ---------------- Asset loading ----------------
+        const images = {};
+        function loadImage(src) {
+            return new Promise(resolve => {
+                const img = new Image();
+                img.onload = () => resolve(img);
+                img.onerror = () => resolve(null);
+                img.src = src;
+            });
+        }
+
+        const ASSET_LIST = [
+            ["bg", BG_IMAGE_PATH],
+            ["climber", CLIMBER_IMAGE_PATH],
+            ["rock", ROCK_IMAGE_PATH],
+            ["helmet", HELMET_IMAGE_PATH],
+            ["cam", CAM_IMAGE_PATH]
+        ];
+
+        let holdImgs = []; // optional
+        async function preload() {
+            for (const [key, path] of ASSET_LIST) {
+                images[key] = await loadImage(path);
+            }
+            // Optional holds
+            for (const p of HOLD_IMAGE_PATHS) {
+                const h = await loadImage(p);
+                if (h) holdImgs.push(h);
+            }
+        }
+
+        // ---------------- World Rows ----------------
+        class Row {
+            constructor(holds, helmetCol = null, grappleCol = null) {
+                this.holds = new Set(holds);
+                this.helmet_col = helmetCol;
+                this.grapple_col = grappleCol;
+                // map col -> Image (picked once so holds don't flicker)
+                this.hold_sprites = new Map();
+                if (holdImgs.length) {
+                    for (const c of this.holds) {
+                        this.hold_sprites.set(c, rndChoice(holdImgs));
+                    }
+                }
+            }
+        }
+
+        const rows_by_index = new Map();
+        let max_generated_row = -1;
+
+        function gen_row_data() {
+            const count = rndInt(HOLDS_PER_ROW_RANGE[0], HOLDS_PER_ROW_RANGE[1]);
+            // choose distinct columns
+            const colsAll = [...Array(COLS).keys()];
+            const cols = [];
+            while (cols.length < count) {
+                const c = rndChoice(colsAll);
+                if (!cols.includes(c)) cols.push(c);
+            }
+            let helmet = Math.random() < HELMET_CHANCE_PER_ROW ? rndChoice(cols) : null;
+            let grapple = Math.random() < GRAPPLE_CHANCE_PER_ROW ? rndChoice(cols) : null;
+            if (helmet !== null && grapple === helmet && cols.length > 1) {
+                const others = cols.filter(c => c !== helmet);
+                grapple = rndChoice(others);
+            }
+            return new Row(cols, helmet, grapple);
+        }
+
+        function get_row(idx) {
+            if (!rows_by_index.has(idx)) {
+                rows_by_index.set(idx, gen_row_data());
+                max_generated_row = Math.max(max_generated_row, idx);
+            }
+            return rows_by_index.get(idx);
+        }
+
+        function ensure_rows_up_to(idx_top_needed) {
+            for (let r = max_generated_row + 1; r <= idx_top_needed; r++) get_row(r);
+        }
+
+        function cleanup_old_rows(camera_base_row) {
+            const cutoff = camera_base_row - 50;
+            for (const k of [...rows_by_index.keys()]) {
+                if (k < cutoff) rows_by_index.delete(k);
+            }
+        }
+
+        // ---------------- Entities ----------------
+        class Player {
+            constructor(col, row_idx) {
+                this.col = col;
+                this.row_index = row_idx;
+                this.helmets = 1;
+                this.grapples = 0;
+                this.inv_frames = 0;
+                this.score = 0;
+                this.blocked_hint_frames = 0;
+            }
+        }
+
+        class Rock {
+            constructor(col, y_rows, vy_rows) {
+                this.col = col * 1.0;
+                this.y_rows = y_rows * 1.0;
+                this.vy_rows = vy_rows * 1.0;
+                this.size_px = images.rock ? Math.floor(Math.min(CELL_W, CELL_H) * 0.6) : Math.floor(CELL_W / 3);
+            }
+            update() {
+                this.y_rows -= this.vy_rows;
+            }
+            screen_rect(camera_base_row) {
+                const screen_row = this.y_rows - camera_base_row;
+                const screen_y = HEIGHT - ((screen_row + 0.5) * CELL_H);
+                const screen_x = (this.col + 0.5) * CELL_W;
+                return {
+                    x: Math.floor(screen_x - this.size_px / 2),
+                    y: Math.floor(screen_y - this.size_px / 2),
+                    w: this.size_px, h: this.size_px
+                };
+            }
+        }
+
+        // ---------------- Camera math ----------------
+        function player_screen_row(player_row, camera_base_row) {
+            return player_row - camera_base_row;
+        }
+
+        function player_screen_rect(player, camera_base_row) {
+            const srow = player_screen_row(player.row_index, camera_base_row);
+            const x = player.col * CELL_W + Math.floor(CELL_W / 2);
+            const y = HEIGHT - ((srow + 0.5) * CELL_H);
+            const size = Math.floor(Math.min(CELL_W, CELL_H) / 2);
+            return { x: Math.floor(x - size / 2), y: Math.floor(y - size / 2), w: size, h: size };
+        }
+
+        function maybe_snap_camera(player, camera_base_row) {
+            const srow = player_screen_row(player.row_index, camera_base_row);
+            if (srow > TOP_MAX_SCREEN_ROW) {
+                camera_base_row = player.row_index - BOTTOM_ANCHOR_ROW;
+            }
+            return camera_base_row;
+        }
+
+        // ---------------- Drawing ----------------
+        function draw_background(camera_base_row) {
+            ctx.save();
+            if (!images.bg) {
+                ctx.fillStyle = BG;
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                ctx.restore();
+                return;
+            }
+            const parallax = (CELL_H * 0.25);
+            let offset = Math.floor((camera_base_row * parallax) % HEIGHT);
+            if (offset < 0) offset += HEIGHT;
+            ctx.drawImage(images.bg, 0, -offset, WIDTH, HEIGHT);
+            ctx.drawImage(images.bg, 0, HEIGHT - offset, WIDTH, HEIGHT);
+            ctx.restore();
+        }
+
+        function draw_rows(camera_base_row) {
+            const bottom_world = camera_base_row;
+            const top_world = camera_base_row + VISIBLE_ROWS - 1;
+            const hold_r = Math.floor(Math.min(CELL_W, CELL_H) / 6);
+
+            for (let world_row = bottom_world; world_row <= top_world; world_row++) {
+                const row = rows_by_index.get(world_row);
+                if (!row) continue;
+
+                const srow = world_row - camera_base_row;
+                const y = HEIGHT - ((srow + 0.5) * CELL_H);
+
+                const occupied = new Set();
+                if (row.helmet_col !== null) occupied.add(row.helmet_col);
+                if (row.grapple_col !== null) occupied.add(row.grapple_col);
+
+                // holds
+                for (const c of row.holds) {
+                    if (occupied.has(c)) continue;
+                    const cx = c * CELL_W + Math.floor(CELL_W / 2);
+                    const img = row.hold_sprites.get(c);
+                    if (img) {
+                        const w = Math.floor(CELL_W * 0.56);
+                        const h = Math.floor(CELL_H * 0.56);
+                        ctx.drawImage(img, Math.floor(cx - w/2), Math.floor(y - h/2), w, h);
+                    } else {
+                        ctx.fillStyle = HOLD_COL;
+                        ctx.beginPath();
+                        ctx.arc(cx, y, hold_r, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                }
+
+                // pickups on top
+                if (row.helmet_col !== null && images.helmet) {
+                    const hx = row.helmet_col * CELL_W + Math.floor(CELL_W / 2);
+                    const s = Math.floor(CELL_W * 0.6);
+                    ctx.drawImage(images.helmet, Math.floor(hx - s/2), Math.floor(y - s/2), s, s);
+                }
+                if (row.grapple_col !== null && images.cam) {
+                    const gx = row.grapple_col * CELL_W + Math.floor(CELL_W / 2);
+                    const s = Math.floor(CELL_W * 0.6);
+                    ctx.drawImage(images.cam, Math.floor(gx - s/2), Math.floor(y - s/2), s, s);
+                }
+            }
+        }
+        const CLIMBER_SCALE = 1.4;
+        function draw_player(player, camera_base_row) {
+            const r = player_screen_rect(player, camera_base_row);
+
+            // draw sprite bigger than the logical hitbox, centered on r
+            const sw = Math.floor(r.w * CLIMBER_SCALE);
+            const sh = Math.floor(r.h * CLIMBER_SCALE);
+            const sx = r.x + Math.floor((r.w - sw) / 2);
+            const sy = r.y + Math.floor((r.h - sh) / 2);
+
+            if (images.climber) {
+                const blink = player.inv_frames > 0 && Math.floor(player.inv_frames / 3) % 2 === 0;
+                if (blink) {
+                    ctx.save();
+                    ctx.globalAlpha = 0.8;
+                    ctx.drawImage(images.climber, sx, sy, sw, sh);
+                    ctx.restore();
+                } else {
+                    ctx.drawImage(images.climber, sx, sy, sw, sh);
+                }
+            } else {
+                // fallback rect (also scaled visually only)
+                const blink = player.inv_frames > 0 && (player.inv_frames % 6) < 3;
+                ctx.fillStyle = blink ? "#ffffff" : PLAYER_COL;
+                roundRect(ctx, sx, sy, sw, sh, 6, true);
+            }
+        }
+
+        function draw_rocks(rocks, camera_base_row) {
+            for (const rock of rocks) {
+                const rect = rock.screen_rect(camera_base_row);
+                if (images.rock) {
+                    ctx.drawImage(images.rock, rect.x, rect.y, rect.w, rect.h);
+                } else {
+                    ctx.fillStyle = ROCK_COL;
+                    roundRect(ctx, rect.x, rect.y, rect.w, rect.h, 4, true);
+                }
+            }
+        }
+
+        function draw_hud(player) {
+            ctx.save();
+            ctx.fillStyle = HUD_BG;
+            ctx.fillRect(0, 0, WIDTH, HUD_HEIGHT);
+
+            ctx.fillStyle = TEXT;
+            ctx.font = "16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+            ctx.textBaseline = "top";
+
+            const hits = `Helmets: ${player.helmets}`;
+            const skips = `Gears: ${player.grapples}`;
+            const score = `Score: ${player.score}`;
+
+            ctx.fillText(hits, 10, 6);
+            ctx.fillText(skips, 10, 6 + 18);
+
+            const scoreW = ctx.measureText(score).width;
+            ctx.fillText(score, WIDTH - scoreW - 10, 6);
+            ctx.restore();
+        }
+
+        function draw_blocked_hint(player) {
+            if (player.blocked_hint_frames > 0) {
+                ctx.save();
+                ctx.fillStyle = WARN;
+                ctx.font = "16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+                const msg = "No hold in that direction";
+                const w = ctx.measureText(msg).width;
+                ctx.fillText(msg, Math.floor((WIDTH - w) / 2), 36);
+                ctx.restore();
+            }
+        }
+
+        function draw_intro() {
+            draw_background(0);
+            ctx.save();
+            ctx.fillStyle = "rgba(0,0,0,0.5)";
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+            let y = Math.floor(HEIGHT / 2 - INTRO_LINES.length * 18 / 2);
+            for (let i = 0; i < INTRO_LINES.length; i++) {
+                ctx.fillStyle = TEXT;
+                ctx.font = (i === 0) ? "bold 40px system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+                    : "16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+                const line = INTRO_LINES[i];
+                const w = ctx.measureText(line).width;
+                ctx.fillText(line, Math.floor((WIDTH - w) / 2), y);
+                y += (i === 0 ? 46 : 20);
+            }
+            ctx.restore();
+        }
+
+        function draw_game_over(death_msg) {
+            ctx.save();
+            ctx.fillStyle = "rgba(0,0,0,0.45)";
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+            ctx.fillStyle = TEXT;
+            ctx.font = "bold 48px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+            const t1 = "Game Over";
+            let w = ctx.measureText(t1).width;
+            ctx.fillText(t1, Math.floor((WIDTH - w)/2), Math.floor(HEIGHT/2 - 80));
+
+            ctx.font = "16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+            w = ctx.measureText(death_msg).width;
+            ctx.fillText(death_msg, Math.floor((WIDTH - w)/2), Math.floor(HEIGHT/2 - 20));
+
+            const t3 = "Press R to restart";
+            w = ctx.measureText(t3).width;
+            ctx.fillText(t3, Math.floor((WIDTH - w)/2), Math.floor(HEIGHT/2 + 20));
+            ctx.restore();
+        }
+
+        function roundRect(ctx, x, y, w, h, r, fill) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.arcTo(x + w, y, x + w, y + h, r);
+            ctx.arcTo(x + w, y + h, x, y + h, r);
+            ctx.arcTo(x, y + h, x, y, r);
+            ctx.arcTo(x, y, x + w, y, r);
+            ctx.closePath();
+            if (fill) ctx.fill();
+        }
+
+        // ---------------- Guarantees ----------------
+        function ensure_next_row_has_option(player) {
+            const next_idx = player.row_index + 1;
+            const row = get_row(next_idx);
+            const candidates = [player.col - 1, player.col, player.col + 1].filter(c => 0 <= c && c < COLS);
+            if (!candidates.some(c => row.holds.has(c))) {
+                const forced = rndChoice(candidates);
+                row.holds.add(forced);
+                if (holdImgs.length && !row.hold_sprites.has(forced)) {
+                    row.hold_sprites.set(forced, rndChoice(holdImgs));
+                }
+                if (row.helmet_col !== null && !row.holds.has(row.helmet_col)) {
+                    row.helmet_col = rndChoice([...row.holds]);
+                }
+                if (row.grapple_col !== null && !row.holds.has(row.grapple_col)) {
+                    row.grapple_col = rndChoice([...row.holds]);
+                }
+            }
+        }
+
+        function ensure_row2_has_option_near(player) {
+            const idx = player.row_index + 2;
+            const row = get_row(idx);
+            const candidates = [player.col - 1, player.col, player.col + 1].filter(c => 0 <= c && c < COLS);
+            if (!candidates.some(c => row.holds.has(c))) {
+                const forced = rndChoice(candidates);
+                row.holds.add(forced);
+                if (holdImgs.length && !row.hold_sprites.has(forced)) {
+                    row.hold_sprites.set(forced, rndChoice(holdImgs));
+                }
+                if (row.helmet_col !== null && !row.holds.has(row.helmet_col)) {
+                    row.helmet_col = rndChoice([...row.holds]);
+                }
+                if (row.grapple_col !== null && !row.holds.has(row.grapple_col)) {
+                    row.grapple_col = rndChoice([...row.holds]);
+                }
+            }
+        }
+
+        // ---------------- Game logic ----------------
+        function can_move_horizontal(dest_col, row_index) {
+            if (!(0 <= dest_col && dest_col < COLS)) return false;
+            const row = get_row(row_index);
+            return row.holds.has(dest_col);
+        }
+
+        function can_move_up_strict(player, dcol) {
+            const dest_col = player.col + dcol;
+            if (!(0 <= dest_col && dest_col < COLS)) return false;
+            const row = get_row(player.row_index + 1);
+            return row.holds.has(dest_col);
+        }
+
+        function pick_helmet_if_any(player) {
+            const row = rows_by_index.get(player.row_index);
+            if (row && row.helmet_col === player.col) {
+                player.helmets += 1;
+                row.helmet_col = null;
+            }
+        }
+
+        function pick_grapple_if_any(player) {
+            const row = rows_by_index.get(player.row_index);
+            if (row && row.grapple_col === player.col) {
+                player.grapples += 1;
+                row.grapple_col = null;
+            }
+        }
+
+        function spawn_rock_towards_player(rocks, player, camera_base_row) {
+            const top_world = camera_base_row + VISIBLE_ROWS - 1;
+            const spawn_y = top_world + (0.5 + Math.random() * 1.5);
+            let col;
+            if (Math.random() < 0.6) {
+                col = clamp(player.col + rndChoice([-1,0,1]), 0, COLS-1);
+            } else {
+                col = rndInt(0, COLS-1);
+            }
+            const vy = ROCK_SPEED_MIN + Math.random() * (ROCK_SPEED_MAX - ROCK_SPEED_MIN);
+            rocks.push(new Rock(col, spawn_y, vy));
+        }
+
+        function collide_player_rocks(player, rocks, camera_base_row) {
+            const pr = player_screen_rect(player, camera_base_row);
+            for (const rock of rocks) {
+                const rr = rock.screen_rect(camera_base_row);
+                if (rectsIntersect(pr, rr)) {
+                    if (player.inv_frames > 0) continue;
+                    if (player.helmets > 0) {
+                        player.helmets -= 1;
+                        player.inv_frames = INVINCIBLE_FRAMES;
+                    } else {
+                        throw "gameover";
+                    }
+                }
+            }
+        }
+
+        function rectsIntersect(a, b) {
+            return !(a.x + a.w < b.x || b.x + b.w < a.x || a.y + a.h < b.y || b.y + b.h < a.y);
+        }
+
+        function move_up_strict(player, dcol, camera_base_row) {
+            ensure_rows_up_to(player.row_index + VISIBLE_ROWS + 6);
+            ensure_next_row_has_option(player);
+            if (can_move_up_strict(player, dcol)) {
+                player.col += dcol;
+                player.row_index += 1;
+                player.score += 1;
+                pick_helmet_if_any(player);
+                pick_grapple_if_any(player);
+                ensure_rows_up_to(player.row_index + VISIBLE_ROWS + 6);
+                ensure_next_row_has_option(player);
+                ensure_row2_has_option_near(player);
+                camera_base_row = maybe_snap_camera(player, camera_base_row);
+                player.blocked_hint_frames = 0;
+            } else {
+                player.blocked_hint_frames = 25;
+            }
+            return camera_base_row;
+        }
+
+        function move_horizontal(player, dcol) {
+            const dest_col = player.col + dcol;
+            if (can_move_horizontal(dest_col, player.row_index)) {
+                player.col = dest_col;
+                pick_helmet_if_any(player);
+                pick_grapple_if_any(player);
+                ensure_next_row_has_option(player);
+                ensure_row2_has_option_near(player);
+                return true;
+            }
+            return false;
+        }
+
+        function use_grapple_skip(player, camera_base_row) {
+            if (player.grapples <= 0) return camera_base_row;
+            ensure_rows_up_to(player.row_index + 2);
+            ensure_row2_has_option_near(player);
+            const row2 = get_row(player.row_index + 2);
+            const opts = [player.col, player.col - 1, player.col + 1]
+                .filter(c => 0 <= c && c < COLS && row2.holds.has(c));
+            const target_col = opts.includes(player.col) ? player.col : rndChoice(opts);
+            player.col = target_col;
+            player.row_index += 2;
+            player.score += 2;
+            player.grapples -= 1;
+            pick_helmet_if_any(player);
+            pick_grapple_if_any(player);
+            ensure_rows_up_to(player.row_index + VISIBLE_ROWS + 6);
+            ensure_next_row_has_option(player);
+            ensure_row2_has_option_near(player);
+            camera_base_row = maybe_snap_camera(player, camera_base_row);
+            player.blocked_hint_frames = 0;
+            return camera_base_row;
+        }
+
+        function ensure_start(player) {
+            const r0 = get_row(0);
+            if (!r0.holds.has(player.col)) r0.holds.add(player.col);
+        }
+
+        function new_game() {
+            rows_by_index.clear();
+            max_generated_row = -1;
+            const player = new Player(Math.floor(COLS/2), 0);
+            ensure_rows_up_to(VISIBLE_ROWS + 6);
+            ensure_start(player);
+            ensure_next_row_has_option(player);
+            ensure_row2_has_option_near(player);
+            let camera_base_row = player.row_index - BOTTOM_ANCHOR_ROW;
+            const rocks = [];
+            let frames = 0;
+            return { player, camera_base_row, rocks, frames };
+        }
+
+        // ---------------- Input ----------------
+        let pressed = new Set();
+        window.addEventListener("keydown", (e) => {
+            pressed.add(e.key);
+
+            // Intro: any key starts
+            if (state === STATE_INTRO) {
+                ({ player, camera_base_row, rocks, frames } = new_game());
+                game_over = false;
+                death_msg = "";
+                state = STATE_PLAYING;
+                pressed.clear();           // avoid sticky arrows from the key that started the game
+                e.preventDefault();
+                return;
+            }
+
+            if (state === STATE_GAMEOVER && (e.key === "r" || e.key === "R" || e.code === "KeyR")) {
+                ({ player, camera_base_row, rocks, frames } = new_game());
+                game_over = false;
+                death_msg = "";
+                state = STATE_PLAYING;
+                pressed.clear();           // clear any held keys between runs
+                e.preventDefault();
+                return;
+            }
+
+            // If not actively playing, ignore other keys
+            if (state !== STATE_PLAYING) return;
+
+            // --- Controls while playing ---
+            if (e.key === "ArrowUp") {
+                const dcol = pressed.has("ArrowLeft") ? -1 : (pressed.has("ArrowRight") ? 1 : 0);
+                camera_base_row = move_up_strict(player, dcol, camera_base_row);
+                e.preventDefault();
+            } else if (e.key === "ArrowLeft") {
+                move_horizontal(player, -1);
+                e.preventDefault();
+            } else if (e.key === "ArrowRight") {
+                move_horizontal(player, +1);
+                e.preventDefault();
+            } else if (e.code === "Space") {
+                camera_base_row = use_grapple_skip(player, camera_base_row);
+                e.preventDefault();
+            } else if (e.key === "Escape") {
+                state = STATE_INTRO;       // soft quit back to intro
+                e.preventDefault();
+            }
+        });
+
+        window.addEventListener("keyup", (e) => pressed.delete(e.key));
+
+        // ---------------- Main loop ----------------
+        const STATE_INTRO = 0, STATE_PLAYING = 1, STATE_GAMEOVER = 2;
+        let state = STATE_INTRO;
+
+        let { player, camera_base_row, rocks, frames } = new_game();
+        let game_over = false;
+        let death_msg = "";
+
+        function step() {
+            // Update
+            if (state === STATE_PLAYING) {
+                frames++;
+                if (player.blocked_hint_frames > 0) player.blocked_hint_frames--;
+
+                if (frames % ROCK_SPAWN_EVERY_FRAMES === 0) {
+                    spawn_rock_towards_player(rocks, player, camera_base_row);
+                }
+
+                for (const r of rocks) r.update();
+
+                const bottom_world = camera_base_row;
+                rocks = rocks.filter(r => r.y_rows > bottom_world - 2);
+
+                try {
+                    collide_player_rocks(player, rocks, camera_base_row);
+                } catch (e) {
+                    if (e === "gameover") {
+                        game_over = true;
+                        death_msg = "Out of helmets! Game Over.";
+                        state = STATE_GAMEOVER;
+                    } else {
+                        throw e;
+                    }
+                }
+
+                if (player.inv_frames > 0) player.inv_frames--;
+
+                ensure_rows_up_to(camera_base_row + VISIBLE_ROWS + 8);
+                cleanup_old_rows(camera_base_row);
+            }
+
+            // Draw
+            draw_background(camera_base_row);
+            draw_rows(camera_base_row);
+            draw_rocks(rocks, camera_base_row);
+            draw_player(player, camera_base_row);
+            draw_hud(player);
+            draw_blocked_hint(player);
+
+            if (state === STATE_INTRO) draw_intro();
+            if (state === STATE_GAMEOVER) draw_game_over(death_msg);
+
+            requestAnimationFrame(step);
+        }
+
+        // Kick off after assets load (we draw even if some assets are missing)
+        preload().then(() => requestAnimationFrame(step));
+    })();
+</script>
+</body>
+</html>
